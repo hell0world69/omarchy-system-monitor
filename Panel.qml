@@ -24,6 +24,7 @@ Panel {
   }
   readonly property bool showRam: setting("showRam", true) !== false
   readonly property bool showTemp: setting("showTemp", true) !== false
+  readonly property bool showGpu: setting("showGpu", true) !== false
   readonly property int cpuWarn: Math.max(1, Math.min(100, Number(setting("cpuWarn", 90)) || 90))
   readonly property int tempWarn: Math.max(30, Math.min(120, Number(setting("tempWarn", 85)) || 85))
 
@@ -41,10 +42,21 @@ Panel {
   property var history: []     // last 60 CPU samples
   property var processes: []
 
+  // GPU (gpu.sh: nvidia-smi or amdgpu sysfs); -1 = unknown
+  property bool gpuPresent: false
+  property string gpuName: ""
+  property int gpuUsage: -1
+  property int gpuTemp: -1
+  property real gpuMemUsed: -1    // MiB
+  property real gpuMemTotal: -1   // MiB
+  property int gpuPower: -1
+  property int gpuPowerLimit: -1
+
   readonly property int historyLength: 60
   readonly property bool cpuHot: sampled && cpu >= cpuWarn
   readonly property bool tempHot: temp >= tempWarn
-  readonly property bool warning: cpuHot || tempHot
+  readonly property bool gpuTempHot: gpuPresent && gpuTemp >= tempWarn
+  readonly property bool warning: cpuHot || tempHot || gpuTempHot
 
   function clampInt(v, lo, hi) {
     var n = parseInt(v, 10)
@@ -72,6 +84,23 @@ Panel {
     sampled = true
   }
 
+  function applyGpuLine(line) {
+    var f = String(line || "").split(",")
+    if (f.length < 7) return
+    function num(v, hi) {
+      var n = Math.round(Number(String(v).trim()))
+      return isFinite(n) && n >= 0 ? Math.min(hi, n) : -1
+    }
+    gpuName = String(f[0]).trim().substring(0, 48)
+    gpuUsage = num(f[1], 100)
+    gpuTemp = num(f[2], 200)
+    gpuMemUsed = num(f[3], 1e7)
+    gpuMemTotal = num(f[4], 1e7)
+    gpuPower = num(f[5], 5000)
+    gpuPowerLimit = num(f[6], 5000)
+    gpuPresent = true
+  }
+
   function formatKiB(kib) {
     var gib = kib / 1048576
     if (gib >= 1) return strings.t("unit.gib").arg(I18n.formatNumber(gib, gib >= 10 ? 0 : 1))
@@ -95,9 +124,22 @@ Panel {
     stdout: SplitParser { onRead: function(data) { root.applyLine(data) } }
     onRunningChanged: if (!running) restartTimer.restart()
   }
-  onIntervalChanged: { sampler.running = false }
+  onIntervalChanged: { sampler.running = false; if (gpuSampler.running) gpuSampler.running = false }
   Component.onCompleted: sampler.running = true
   Timer { id: restartTimer; interval: 2000; onTriggered: sampler.running = true }
+
+  // gpu.sh exits at once when there is no supported GPU; only restart it after
+  // it has produced data (driver hiccup), so a GPU-less machine spawns nothing.
+  readonly property string gpuPath: String(Qt.resolvedUrl("gpu.sh")).replace(/^file:\/\//, "")
+  Process {
+    id: gpuSampler
+    command: ["bash", root.gpuPath, String(root.interval)]
+    running: root.showGpu
+    stdout: SplitParser { onRead: function(data) { root.applyGpuLine(data) } }
+    onRunningChanged: if (!running && root.showGpu && root.gpuPresent) gpuRestartTimer.restart()
+  }
+  onShowGpuChanged: if (!showGpu) gpuPresent = false
+  Timer { id: gpuRestartTimer; interval: 5000; onTriggered: gpuSampler.running = root.showGpu }
 
   Process {
     id: topProc
@@ -137,7 +179,13 @@ Panel {
     var parts = [strings.t("bar.cpu").arg(cpu)]
     if (showRam) parts.push(strings.t("bar.ram").arg(ram))
     if (showTemp && temp >= 0) parts.push(strings.t("bar.temp").arg(temp))
-    return parts.join("  ")
+    var text = parts.join("  ")
+    if (showGpu && gpuPresent && gpuUsage >= 0) {
+      var g = strings.t("bar.gpu").arg(gpuUsage)
+      if (showTemp && gpuTemp >= 0) g += "  " + strings.t("bar.temp").arg(gpuTemp)
+      text += "   " + g
+    }
+    return text
   }
 
   implicitWidth: button.implicitWidth
@@ -155,6 +203,8 @@ Panel {
     active: root.warning
     tooltipText: strings.t("tooltip").arg(root.cpu).arg(root.ram)
       + (root.temp >= 0 ? strings.t("tooltip.temp").arg(root.temp) : "")
+      + (root.gpuPresent ? strings.t("tooltip.gpu").arg(Math.max(0, root.gpuUsage))
+         + (root.gpuTemp >= 0 ? strings.t("tooltip.temp").arg(root.gpuTemp) : "") : "")
     onPressed: function(b) { root.toggle() }
 
     Row {
@@ -359,6 +409,76 @@ Panel {
             hot: root.tempHot
             showPercent: false
             detail: strings.t("value.temp").arg(root.temp)
+          }
+        }
+
+        // GPU
+        PanelSeparator { visible: root.gpuPresent; width: parent.width; foreground: root.bar.foreground }
+
+        Item {
+          visible: root.gpuPresent
+          width: parent.width
+          implicitHeight: gpuHeader.implicitHeight
+
+          PanelSectionHeader {
+            id: gpuHeader
+            anchors.left: parent.left
+            text: strings.t("label.gpu")
+            foreground: root.bar.foreground
+            fontFamily: root.bar.fontFamily
+          }
+          Text {
+            textFormat: Text.PlainText
+            anchors.right: parent.right
+            anchors.left: gpuHeader.right
+            anchors.leftMargin: Style.space(8)
+            anchors.verticalCenter: gpuHeader.verticalCenter
+            horizontalAlignment: Text.AlignRight
+            elide: Text.ElideLeft
+            text: root.gpuName
+            color: root.bar.foreground
+            opacity: 0.6
+            font.family: root.bar.fontFamily
+            font.pixelSize: Style.font.bodySmall
+          }
+        }
+
+        Column {
+          visible: root.gpuPresent
+          width: parent.width
+          spacing: Style.space(8)
+
+          Meter {
+            visible: root.gpuUsage >= 0
+            label: strings.t("label.gpuUsage")
+            percent: Math.max(0, root.gpuUsage)
+            hot: false
+            showPercent: false
+            detail: strings.t("value.percent").arg(Math.max(0, root.gpuUsage))
+          }
+          Meter {
+            visible: root.gpuMemTotal > 0
+            label: strings.t("label.vram")
+            percent: root.gpuMemTotal > 0 ? Math.round(100 * Math.max(0, root.gpuMemUsed) / root.gpuMemTotal) : 0
+            detail: strings.t("value.of").arg(root.formatKiB(Math.max(0, root.gpuMemUsed) * 1024)).arg(root.formatKiB(root.gpuMemTotal * 1024))
+          }
+          Meter {
+            visible: root.gpuTemp >= 0
+            label: strings.t("label.gpuTemp")
+            percent: Math.min(100, Math.max(0, root.gpuTemp))
+            hot: root.gpuTempHot
+            showPercent: false
+            detail: strings.t("value.temp").arg(root.gpuTemp)
+          }
+          Meter {
+            visible: root.gpuPower >= 0
+            label: strings.t("label.gpuPower")
+            percent: root.gpuPowerLimit > 0 ? Math.round(100 * root.gpuPower / root.gpuPowerLimit) : 0
+            hot: false
+            showPercent: false
+            detail: root.gpuPowerLimit > 0
+              ? strings.t("value.of").arg(strings.t("unit.watt").arg(root.gpuPower)).arg(strings.t("unit.watt").arg(root.gpuPowerLimit))
+              : strings.t("unit.watt").arg(root.gpuPower)
           }
         }
 

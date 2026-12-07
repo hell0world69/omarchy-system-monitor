@@ -22,5 +22,13 @@
   "unit.mib": "%1 MiB",
   "uptime.days": "%1d %2h",
   "uptime.hours": "%1h %2m",
-  "uptime.minutes": "%1m"
+  "uptime.minutes": "%1m",
+  "bar.gpu": "󰢮 %1%",
+  "tooltip.gpu": " · GPU %1%",
+  "label.gpu": "GPU",
+  "label.gpuUsage": "GPU usage",
+  "label.vram": "Video memory",
+  "label.gpuTemp": "GPU temperature",
+  "label.gpuPower": "Power",
+  "unit.watt": "%1 W"
 }
